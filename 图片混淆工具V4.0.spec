@@ -2,11 +2,11 @@
 
 
 a = Analysis(
-    ['Image.py'],
+    ['Image.py', 'image_processing.py'],
     pathex=[],
     binaries=[],
     datas=[],
-    hiddenimports=[],
+    hiddenimports=['image_processing'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

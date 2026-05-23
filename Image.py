@@ -12,9 +12,54 @@ import subprocess
 import threading
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from PIL import Image, ImageTk
 import numpy as np
+from image_processing import process_image_for_pool, encrypt_image, decrypt_image, invert_colors, tile_process
+
+# ===== 多进程工作函数（必须放在模块级别，供 multiprocessing.Process 调用）=====
+def batch_image_worker(task):
+    """
+    批量处理图片的工作函数 - 必须定义在模块级别，供 multiprocessing.Process 调用
+    处理完成后将结果写入临时JSON文件（避免Queue通信不可靠问题）
+    """
+    result_file = task['result_file']
+    result = {'success': False, 'filename': task['original_name'], 'temp_path': None, 'error': None}
+    
+    try:
+        from image_processing import encrypt_image, decrypt_image, invert_colors, tile_process
+        
+        input_path = task['input_path']
+        output_path = task['output_path']
+        mode = task['mode']
+        tile_size = task['tile_size']
+        
+        if mode == 'encrypt':
+            process_func = encrypt_image
+        elif mode == 'decrypt':
+            process_func = decrypt_image
+        elif mode == 'invert':
+            process_func = invert_colors
+        else:
+            process_func = encrypt_image
+        
+        tile_process(input_path, output_path, process_func, tile_size, None)
+        result['success'] = True
+        result['temp_path'] = output_path
+    except Exception as e:
+        result['success'] = False
+        result['error'] = str(e)
+    
+    # 写入结果文件
+    try:
+        import json
+        with open(result_file, 'w', encoding='utf-8') as f:
+            json.dump(result, f)
+    except Exception:
+        pass  # 静默失败，结果文件写入失败不影响整体流程
+
+# 希尔伯特曲线坐标缓存
+_gilbert_cache = {}
 
 # 增加PIL图片大小限制，支持处理更大的图片
 Image.MAX_IMAGE_PIXELS = 1024 * 1024 * 1024  # 10亿像素限制
@@ -349,202 +394,7 @@ def calculate_efficiency_mode_workers():
 # 希尔伯特曲线坐标缓存
 _gilbert_cache = {}
 
-def gilbert2d(width, height):
-    """
-    生成希尔伯特曲线坐标（带缓存优化）
-    
-    Args:
-        width: 图片宽度
-        height: 图片高度
-    
-    Returns:
-        numpy数组: 希尔伯特曲线坐标 [N, 2]
-    """
-    cache_key = (width, height)
-    if cache_key in _gilbert_cache:
-        return _gilbert_cache[cache_key].copy()
-    
-    coordinates = []
-    
-    def generate2d(x, y, ax, ay, bx, by):
-        w = abs(ax + ay)
-        h = abs(bx + by)
-        
-        dax = 1 if ax > 0 else (-1 if ax < 0 else 0)
-        day = 1 if ay > 0 else (-1 if ay < 0 else 0)
-        dbx = 1 if bx > 0 else (-1 if bx < 0 else 0)
-        dby = 1 if by > 0 else (-1 if by < 0 else 0)
-        
-        if h == 1:
-            for i in range(w):
-                coordinates.append((x, y))
-                x += dax
-                y += day
-            return
-        
-        if w == 1:
-            for i in range(h):
-                coordinates.append((x, y))
-                x += dbx
-                y += dby
-            return
-        
-        ax2, ay2 = ax // 2, ay // 2
-        bx2, by2 = bx // 2, by // 2
-        
-        w2 = abs(ax2 + ay2)
-        h2 = abs(bx2 + by2)
-        
-        if 2 * w > 3 * h:
-            if (w2 % 2) and (w > 2):
-                ax2 += dax
-                ay2 += day
-            
-            generate2d(x, y, ax2, ay2, bx, by)
-            generate2d(x + ax2, y + ay2, ax - ax2, ay - ay2, bx, by)
-        else:
-            if (h2 % 2) and (h > 2):
-                bx2 += dbx
-                by2 += dby
-            
-            generate2d(x, y, bx2, by2, ax2, ay2)
-            generate2d(x + bx2, y + by2, ax, ay, bx - bx2, by - by2)
-            generate2d(x + (ax - dax) + (bx2 - dbx), y + (ay - day) + (by2 - dby),
-                      -bx2, -by2, -(ax - ax2), -(ay - ay2))
-    
-    if width >= height:
-        generate2d(0, 0, width, 0, 0, height)
-    else:
-        generate2d(0, 0, 0, height, width, 0)
-    
-    # 转换为numpy数组并缓存
-    result = np.array(coordinates, dtype=np.int64)
-    _gilbert_cache[cache_key] = result
-    return result.copy()
 
-
-def encrypt_image(img):
-    """
-    混淆图片（使用numpy向量化优化）
-    
-    Args:
-        img: PIL Image对象
-    
-    Returns:
-        混淆后的PIL Image对象
-    """
-    width, height = img.size
-    
-    # 将图片转换为numpy数组
-    img_array = np.array(img)
-    
-    # 获取希尔伯特曲线坐标
-    curve = gilbert2d(width, height)
-    
-    # 计算偏移量：基于黄金分割比例
-    total_pixels = width * height
-    offset = round((math.sqrt(5) - 1) / 2 * total_pixels)
-    
-    # 计算索引映射
-    old_indices = curve[:, 0] + curve[:, 1] * width
-    new_indices = curve[(np.arange(total_pixels) + offset) % total_pixels]
-    new_indices = new_indices[:, 0] + new_indices[:, 1] * width
-    
-    # 扁平化数组并重新排列
-    if img_array.ndim == 3:
-        # RGB/RGBA模式
-        flat_array = img_array.reshape(-1, img_array.shape[-1])
-        result_flat = flat_array[old_indices]
-        result_flat = result_flat[np.argsort(new_indices)]
-        result_array = result_flat.reshape(height, width, -1)
-    else:
-        # 灰度模式
-        flat_array = img_array.ravel()
-        result_flat = flat_array[old_indices]
-        result_flat = result_flat[np.argsort(new_indices)]
-        result_array = result_flat.reshape(height, width)
-    
-    # 转换回PIL Image
-    result_img = Image.fromarray(result_array)
-    return result_img
-
-
-def decrypt_image(img):
-    """
-    解混淆图片（使用numpy向量化优化）
-    
-    Args:
-        img: PIL Image对象
-    
-    Returns:
-        解混淆后的PIL Image对象
-    """
-    width, height = img.size
-    
-    # 将图片转换为numpy数组
-    img_array = np.array(img)
-    
-    # 获取希尔伯特曲线坐标
-    curve = gilbert2d(width, height)
-    
-    # 计算偏移量：基于黄金分割比例
-    total_pixels = width * height
-    offset = round((math.sqrt(5) - 1) / 2 * total_pixels)
-    
-    # 计算索引映射（解密是加密的逆过程）
-    new_indices = curve[:, 0] + curve[:, 1] * width
-    old_indices = curve[(np.arange(total_pixels) + offset) % total_pixels]
-    old_indices = old_indices[:, 0] + old_indices[:, 1] * width
-    
-    # 扁平化数组并重新排列
-    if img_array.ndim == 3:
-        # RGB/RGBA模式
-        flat_array = img_array.reshape(-1, img_array.shape[-1])
-        result_flat = flat_array[old_indices]
-        result_flat = result_flat[np.argsort(new_indices)]
-        result_array = result_flat.reshape(height, width, -1)
-    else:
-        # 灰度模式
-        flat_array = img_array.ravel()
-        result_flat = flat_array[old_indices]
-        result_flat = result_flat[np.argsort(new_indices)]
-        result_array = result_flat.reshape(height, width)
-    
-    # 转换回PIL Image
-    result_img = Image.fromarray(result_array)
-    return result_img
-
-
-def invert_colors(img):
-    """
-    反色处理图片（使用numpy向量化优化）
-    
-    Args:
-        img: PIL Image对象
-    
-    Returns:
-        反色后的PIL Image对象
-    """
-    # 将图片转换为numpy数组
-    img_array = np.array(img)
-    
-    # 反色处理：255 - 像素值
-    if img_array.ndim == 3:
-        # RGB/RGBA模式
-        if img_array.shape[-1] == 4:
-            # RGBA模式，保留alpha通道
-            result_array = img_array.copy()
-            result_array[:, :, :3] = 255 - result_array[:, :, :3]
-        else:
-            # RGB模式
-            result_array = 255 - img_array
-    else:
-        # 灰度模式
-        result_array = 255 - img_array
-    
-    # 转换回PIL Image
-    result_img = Image.fromarray(result_array)
-    return result_img
 
 
 def process_single_image(input_path, output_path, mode):
@@ -779,7 +629,6 @@ class ImageObfuscationApp:
         # 批量处理状态
         self.batch_processing = False
         self.batch_temp_files = []
-        self.batch_processed_count = 0
         self.batch_errors = []
         
         # 初始化样式
@@ -1258,6 +1107,16 @@ class ImageObfuscationApp:
         self.stop_btn.config(state=tk.DISABLED)
         self.status_label.config(text="正在停止...")
         
+        # 终止所有正在运行的子进程
+        if hasattr(self, 'processes') and self.processes:
+            for p in self.processes:
+                try:
+                    if p.is_alive():
+                        p.terminate()
+                except Exception:
+                    pass
+            self.processes = []
+        
         # 如果是批量处理，也设置批量处理标志
         if hasattr(self, 'batch_processing') and self.batch_processing:
             self.batch_processing = False
@@ -1269,6 +1128,16 @@ class ImageObfuscationApp:
             self.should_stop = True
             if hasattr(self, 'batch_processing'):
                 self.batch_processing = False
+        
+        # 终止所有正在运行的子进程
+        if hasattr(self, 'processes') and self.processes:
+            for p in self.processes:
+                try:
+                    if p.is_alive():
+                        p.terminate()
+                except Exception:
+                    pass
+            self.processes = []
         
         # 重置所有状态
         self.current_image = None
@@ -1286,7 +1155,6 @@ class ImageObfuscationApp:
         if hasattr(self, 'batch_processing'):
             self.batch_processing = False
             self.batch_temp_files = []
-            self.batch_processed_count = 0
             self.batch_errors = []
         
         # 重置UI
@@ -1621,8 +1489,8 @@ class ImageObfuscationApp:
         self.batch_processing = True
         self.should_stop = False  # 重置停止标志
         self.batch_temp_files = []  # 存储临时文件路径
-        self.batch_processed_count = 0  # 已处理计数
         self.batch_errors = []  # 错误记录
+        self.processes = []  # 存储正在运行的子进程
         
         # 创建临时文件夹
         self.temp_dir = os.path.join(os.getcwd(), 'obfuscation')
@@ -1633,7 +1501,7 @@ class ImageObfuscationApp:
         self.process_btn.config(state=tk.DISABLED)
         self.stop_btn.config(state=tk.NORMAL)  # 启用停止按钮
         self.save_btn.config(state=tk.DISABLED)
-        self.progress['value'] = 0
+        self.progress['value'] = 0  # 重置进度条
         
         # 根据效率模式选择工作进程数
         if self.efficiency_mode_var.get():
@@ -1660,38 +1528,108 @@ class ImageObfuscationApp:
         
         self.status_label.config(text=f"并行处理模式: 使用 {worker_count} 个进程")
         
-        # 使用多进程并行处理（突破GIL限制）
+        # 使用多进程并行处理（文件IPC通信，比Queue更可靠）
         def batch_worker():
-            # 准备任务参数
-            tasks = [(f, input_dir, mode, self.temp_dir, self.optimal_tile_size) for f in image_files]
+            import json
+            from multiprocessing import Process
             
-            # 使用多进程处理，突破GIL限制
-            with ProcessPoolExecutor(max_workers=worker_count) as executor:
-                # 提交所有任务（使用模块级别的process_image_for_pool函数）
-                futures = {executor.submit(process_image_for_pool, task): task[0] for task in tasks}
-                
-                for future in as_completed(futures):
-                    if self.should_stop:
-                        executor.shutdown(wait=False, cancel_futures=True)
-                        break
-                    
-                    filename = futures[future]
+            def _poll_result_files(tasks, processed_indices, result_file_dir):
+                """轮询结果文件，处理已完成的子进程结果"""
+                for idx, task in enumerate(tasks):
+                    if idx in processed_indices:
+                        continue
+                    result_file = task['result_file']
+                    if not os.path.exists(result_file):
+                        continue
                     try:
-                        success, fname, temp_path, error = future.result()
+                        with open(result_file, 'r', encoding='utf-8') as f:
+                            result = json.load(f)
+                        processed_indices.add(idx)
                         
-                        if success:
+                        if result['success']:
+                            temp_path = result['temp_path']
+                            filename = result['filename']
                             self.batch_temp_files.append(temp_path)
-                            # 更新UI显示最新完成的图片
-                            self.root.after(0, lambda tp=temp_path, fn=fname: self.on_batch_image_processed(tp, fn))
+                            self.root.after(0, lambda tp=temp_path, fn=filename: self.on_batch_image_processed(tp, fn))
                         else:
-                            self.batch_errors.append((fname, error))
-                    except Exception as e:
-                        self.batch_errors.append((filename, str(e)))
-                    
-                    # 更新进度
-                    self.batch_processed_count += 1
-                    progress = (self.batch_processed_count / self.batch_total) * 100
-                    self.root.after(0, lambda p=progress: self.update_batch_progress(p))
+                            self.batch_errors.append((result['filename'], result['error']))
+                        
+                        # 更新进度
+                        success_count = len(self.batch_temp_files)
+                        progress = (success_count / self.batch_total) * 100
+                        self.root.after(0, lambda p=progress, cnt=success_count: self.update_batch_progress(p, cnt))
+                        
+                        # 删除已完成的结果文件
+                        try:
+                            os.remove(result_file)
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
+            
+            # 创建结果文件目录
+            result_file_dir = os.path.join(self.temp_dir, '_results')
+            if not os.path.exists(result_file_dir):
+                os.makedirs(result_file_dir)
+            
+            # 准备任务参数（每个任务有一个唯一的结果文件）
+            tasks = []
+            for i, f in enumerate(image_files):
+                name, ext = os.path.splitext(f)
+                input_path = os.path.join(input_dir, f)
+                output_filename = f"{name}_{mode}{ext}"
+                output_path = os.path.join(self.temp_dir, output_filename)
+                result_file = os.path.join(result_file_dir, f"_result_{i}.json")
+                tasks.append({
+                    'input_path': input_path,
+                    'output_path': output_path,
+                    'mode': mode,
+                    'tile_size': self.optimal_tile_size,
+                    'original_name': f,
+                    'result_file': result_file
+                })
+            
+            self.processes = []
+            processed_indices = set()
+            
+            # 分批启动进程
+            for i, task in enumerate(tasks):
+                if self.should_stop:
+                    break
+                
+                p = Process(target=batch_image_worker, args=(task,))
+                self.processes.append(p)
+                p.start()
+                
+                # 控制并发数，同时检查已完成的结果
+                while len([p for p in self.processes if p.is_alive()]) >= worker_count:
+                    if self.should_stop:
+                        break
+                    _poll_result_files(tasks, processed_indices, result_file_dir)
+                    import time
+                    time.sleep(0.1)
+            
+            # 等待所有进程完成
+            while len(processed_indices) < len(tasks) and not self.should_stop:
+                _poll_result_files(tasks, processed_indices, result_file_dir)
+                import time
+                time.sleep(0.1)
+            
+            # 如果需要停止，终止所有进程
+            if self.should_stop:
+                for p in self.processes:
+                    if p.is_alive():
+                        p.terminate()
+            
+            # 清理结果文件目录
+            try:
+                import shutil
+                shutil.rmtree(result_file_dir, ignore_errors=True)
+            except Exception:
+                pass
+            
+            # 清空进程列表
+            self.processes = []
             
             # 处理完成
             self.root.after(0, self.on_batch_finished)
@@ -1699,10 +1637,10 @@ class ImageObfuscationApp:
         # 在单独的线程中执行批量处理，避免阻塞UI
         threading.Thread(target=batch_worker, daemon=True).start()
     
-    def update_batch_progress(self, progress):
+    def update_batch_progress(self, progress, success_count=0):
         """更新批量处理进度条"""
         self.progress['value'] = progress
-        self.status_label.config(text=f"处理中: {self.batch_processed_count}/{self.batch_total} ({progress:.1f}%)")
+        self.status_label.config(text=f"处理中: {success_count}/{self.batch_total} ({progress:.1f}%)")
     
     def on_batch_image_processed(self, temp_path, filename):
         """单张图片处理完成后的回调"""
@@ -1849,10 +1787,10 @@ if __name__ == '__main__':
     # 多进程支持 - PyInstaller 打包必需
     multiprocessing.freeze_support()
     
-    # 设置多进程启动方式
+    # 设置多进程启动方式（强制设置，解决 Windows Server 2019 问题）
     if sys.platform.startswith('win'):
         try:
-            multiprocessing.set_start_method('spawn')
+            multiprocessing.set_start_method('spawn', force=True)
         except RuntimeError:
             pass
     
