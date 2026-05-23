@@ -22,7 +22,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='图片混淆工具V4.0',
+    name='图片混淆工具V5.0',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

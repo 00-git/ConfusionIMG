@@ -16,6 +16,8 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_compl
 from PIL import Image, ImageTk
 import numpy as np
 from image_processing import process_image_for_pool, encrypt_image, decrypt_image, invert_colors, tile_process
+import ctypes
+from ctypes import wintypes
 
 # ===== 多进程工作函数（必须放在模块级别，供 multiprocessing.Process 调用）=====
 def batch_image_worker(task):
@@ -351,34 +353,69 @@ def detect_system_node_count():
     except Exception:
         return 1
 
+
+def get_numa_socket_cores():
+    """
+    检测NUMA节点/物理CPU插槽数量，返回当前进程应绑定的CPU核心列表
+    
+    在多插槽（多路）服务器上，跨插槽访问内存会产生额外的总线调度延迟。
+    此函数将工作进程绑定到同一个物理CPU插槽，避免跨NUMA节点通信。
+    
+    Returns:
+        list or None: 应绑定的CPU核心列表（单插槽系统返回None）
+    """
+    try:
+        import subprocess as _subprocess
+        
+        # 通过wmic获取物理CPU插槽数量
+        result = _subprocess.run(
+            'wmic cpu get NumberOfCores /format:csv',
+            capture_output=True, text=True, shell=True,
+            timeout=5
+        )
+        lines = [l.strip() for l in result.stdout.strip().split('\n') if l.strip()]
+        socket_count = len(lines) - 1  # 减去csv表头行
+        
+        if socket_count < 2:
+            return None
+        
+        total_logical = psutil.cpu_count(logical=True)
+        cores_per_socket = total_logical // socket_count
+        
+        return list(range(cores_per_socket))
+    except Exception:
+        return None
+
+
 def calculate_efficiency_mode_workers():
     """
-    计算效率模式下的工作线程数和内存限制
+    计算效率模式下的工作进程数和内存限制
     
-    激进策略：
-    - 多节点系统（>=64逻辑核心）：仅使用单个节点的线程，避免总线交换延迟
-    - 单节点系统：使用总核心数的50%
+    策略：
+    - 双插槽（多节点）系统：仅使用单个物理CPU插槽的核心，避免跨总线调度延迟
+    - 单插槽系统：使用总核心数的50%
     - 内存限制：系统总内存的65%
     
     Returns:
-        dict: 包含worker数量和内存限制
+        dict: 包含worker数量、内存限制和CPU亲和性配置
     """
     resources = get_system_resources()
     cpu_count = resources['cpu_count']
     
-    # 检测系统节点数量
-    node_count = detect_system_node_count()
+    # 检测物理CPU插槽并获取应绑定的核心
+    socket_cores = get_numa_socket_cores()
     
-    if node_count > 1:
-        # 多节点系统：仅使用单个节点的线程
-        # 将总线程数平均分配到各个节点
-        single_node_threads = cpu_count // node_count
-        worker_count = single_node_threads
-        mode_desc = f"多节点模式 ({node_count}个节点，使用单节点的{single_node_threads}线程)"
+    if socket_cores is not None:
+        # 双插槽系统：仅使用单个插槽的核心
+        available_cores = len(socket_cores)
+        worker_count = max(1, available_cores // 2)
+        socket_count = cpu_count // available_cores
+        mode_desc = f"NUMA优化 ({socket_count}路CPU，使用1路{available_cores}核)"
     else:
-        # 单节点系统：使用总核心数的50%
+        # 单插槽系统：使用总核心数的50%
         worker_count = max(1, int(cpu_count * 0.5))
         mode_desc = "单节点模式"
+        socket_cores = None
     
     # 内存限制：系统总内存的65%
     memory_limit = resources['total_memory'] * 0.65
@@ -387,7 +424,8 @@ def calculate_efficiency_mode_workers():
         'worker_count': worker_count,
         'memory_limit': memory_limit,
         'memory_limit_gb': memory_limit / (1024 ** 3),
-        'mode_desc': mode_desc
+        'mode_desc': mode_desc,
+        'socket_cores': socket_cores
     }
 
 
@@ -608,7 +646,7 @@ def process_directory(input_dir, output_dir, mode, efficiency_mode=False, progre
 class ImageObfuscationApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("图片混淆工具 V3.0 - 希尔伯特曲线")
+        self.root.title("图片混淆工具 V5.0 - 希尔伯特曲线")
         self.root.geometry("1024x680")
         self.root.minsize(700, 550)
         
@@ -728,7 +766,7 @@ class ImageObfuscationApp:
         
         ttk.Radiobutton(
             mode_frame,
-            text="🌱 节能模式 (单线程)",
+            text="🌱 节能模式 (单进程)",
             variable=self.efficiency_mode_var,
             value=False,
             command=self.on_mode_changed
@@ -736,7 +774,7 @@ class ImageObfuscationApp:
         
         ttk.Radiobutton(
             mode_frame,
-            text="⚡ 效率模式 (多线程)",
+            text="⚡ 效率模式 (多进程)",
             variable=self.efficiency_mode_var,
             value=True,
             command=self.on_mode_changed
@@ -799,7 +837,7 @@ class ImageObfuscationApp:
         
         self.file_label = ttk.Label(
             file_frame, 
-            text="未选择文件", 
+            text="拖拽图片或目录到窗口 | 或点击上方按钮选择文件", 
             foreground="gray"
         )
         self.file_label.pack(pady=5)
@@ -985,11 +1023,12 @@ class ImageObfuscationApp:
         try:
             resources = get_system_resources()
             efficiency = calculate_efficiency_mode_workers()
+            mode_desc = efficiency.get('mode_desc', '效率模式')
             
             info_text = (
                 f"CPU: {resources['cpu_count']} 核 | "
                 f"内存: {resources['total_memory_gb']:.1f} GB | "
-                f"效率模式: {efficiency['worker_count']} 线程, {efficiency['memory_limit_gb']:.1f} GB 内存"
+                f"{mode_desc}: {efficiency['worker_count']} 进程"
             )
             
             self.system_info_label.config(text=info_text)
@@ -1001,12 +1040,13 @@ class ImageObfuscationApp:
         efficiency = calculate_efficiency_mode_workers()
         
         if self.efficiency_mode_var.get():
+            mode_desc = efficiency.get('mode_desc', '效率模式')
             detail = (
-                f"使用 {efficiency['worker_count']} 个线程进行批量处理 | "
-                f"内存限制: {efficiency['memory_limit_gb']:.1f} GB (系统内存的40%)"
+                f"{mode_desc} | {efficiency['worker_count']} 个进程 | "
+                f"内存限制: {efficiency['memory_limit_gb']:.1f} GB"
             )
         else:
-            detail = "使用单线程处理，资源占用较低"
+            detail = "单线程处理，资源占用较低 | 适用于小批量处理"
         
         self.mode_detail_label.config(text=detail)
     
@@ -1480,6 +1520,64 @@ class ImageObfuscationApp:
         # 启用开始处理按钮
         self.process_btn.config(state=tk.NORMAL)
     
+    def handle_dropped_files(self, file_paths):
+        """处理拖拽进来的文件"""
+        supported_formats = ('.jpg', '.jpeg', '.png', '.bmp', '.webp')
+        image_files = []
+        dirs = []
+        
+        for path in file_paths:
+            if os.path.isfile(path) and path.lower().endswith(supported_formats):
+                image_files.append(path)
+            elif os.path.isdir(path):
+                dirs.append(path)
+        
+        # 如果拖入的是目录，按批量处理模式处理
+        if dirs and not image_files:
+            for d in dirs:
+                files = [f for f in os.listdir(d) if f.lower().endswith(supported_formats)]
+                if files:
+                    self.batch_input_dir = d
+                    self.batch_files = files
+                    self.batch_total = len(files)
+                    self.batch_mode = self.process_mode_var.get()
+                    self.file_label.config(text=f"批量模式: {os.path.basename(d)} ({len(files)} 张)")
+                    self.status_label.config(text=f"拖入目录，共 {len(files)} 张图片，点击开始处理")
+                    self.process_btn.config(state=tk.NORMAL)
+                    return
+            return
+        
+        # 拖入的是单张图片
+        if len(image_files) == 1:
+            self.cleanup_temp_file()
+            self.should_stop = False
+            self.stop_btn.config(state=tk.DISABLED)
+            self.batch_input_dir = None
+            self.batch_files = None
+            self.batch_total = 0
+            self.batch_mode = None
+            self.current_image_path = image_files[0]
+            self.file_label.config(text=os.path.basename(image_files[0]))
+            try:
+                with Image.open(image_files[0]) as img:
+                    self.show_preview(img)
+                self.process_btn.config(state=tk.NORMAL)
+                self.processed_image = None
+                self.processed_image_path = None
+                self.save_btn.config(state=tk.DISABLED)
+                self.status_label.config(text="已加载图片（拖拽）")
+            except Exception as e:
+                messagebox.showerror("错误", f"无法打开图片: {str(e)}")
+        elif len(image_files) > 1:
+            parent_dir = os.path.dirname(image_files[0])
+            self.batch_input_dir = parent_dir
+            self.batch_files = [os.path.basename(f) for f in image_files]
+            self.batch_total = len(self.batch_files)
+            self.batch_mode = self.process_mode_var.get()
+            self.file_label.config(text=f"批量模式: {len(image_files)} 张图片（拖拽）")
+            self.status_label.config(text=f"拖入 {len(image_files)} 张图片，点击开始处理")
+            self.process_btn.config(state=tk.NORMAL)
+    
     def start_batch_process(self, input_dir, mode, image_files):
         """开始多进程并行批量处理"""
         self.batch_input_dir = input_dir
@@ -1491,6 +1589,7 @@ class ImageObfuscationApp:
         self.batch_temp_files = []  # 存储临时文件路径
         self.batch_errors = []  # 错误记录
         self.processes = []  # 存储正在运行的子进程
+        self.batch_start_time = time.time()  # 记录开始时间
         
         # 创建临时文件夹
         self.temp_dir = os.path.join(os.getcwd(), 'obfuscation')
@@ -1506,10 +1605,16 @@ class ImageObfuscationApp:
         # 根据效率模式选择工作进程数
         if self.efficiency_mode_var.get():
             efficiency_config = calculate_efficiency_mode_workers()
-            # 使用计算好的工作线程数（已考虑50%的CPU使用率）
             worker_count = efficiency_config['worker_count']
+            socket_cores = efficiency_config.get('socket_cores')
         else:
             worker_count = 1
+            socket_cores = None
+        
+        if socket_cores:
+            self.status_label.config(text=f"NUMA亲和: 使用 {worker_count} 个进程 (绑定于 {len(socket_cores)} 核)")
+        else:
+            self.status_label.config(text=f"并行处理模式: 使用 {worker_count} 个进程")
         
         # 获取可用内存（GB）
         available_memory_gb = psutil.virtual_memory().available / (1024 ** 3)
@@ -1525,8 +1630,6 @@ class ImageObfuscationApp:
             worker_count = min(worker_count, cpu_count - 1)
         
         worker_count = max(1, worker_count)
-        
-        self.status_label.config(text=f"并行处理模式: 使用 {worker_count} 个进程")
         
         # 使用多进程并行处理（文件IPC通信，比Queue更可靠）
         def batch_worker():
@@ -1601,6 +1704,13 @@ class ImageObfuscationApp:
                 self.processes.append(p)
                 p.start()
                 
+                # 设置CPU亲和性：绑定到同一物理CPU插槽
+                if socket_cores:
+                    try:
+                        psutil.Process(p.pid).cpu_affinity(socket_cores)
+                    except Exception:
+                        pass
+                
                 # 控制并发数，同时检查已完成的结果
                 while len([p for p in self.processes if p.is_alive()]) >= worker_count:
                     if self.should_stop:
@@ -1638,9 +1748,11 @@ class ImageObfuscationApp:
         threading.Thread(target=batch_worker, daemon=True).start()
     
     def update_batch_progress(self, progress, success_count=0):
-        """更新批量处理进度条"""
+        """更新批量处理进度条和速度"""
+        elapsed = time.time() - self.batch_start_time
+        speed = success_count / elapsed if elapsed > 0 else 0
         self.progress['value'] = progress
-        self.status_label.config(text=f"处理中: {success_count}/{self.batch_total} ({progress:.1f}%)")
+        self.status_label.config(text=f"处理中: {success_count}/{self.batch_total} ({progress:.1f}%) - {speed:.1f}张/秒")
     
     def on_batch_image_processed(self, temp_path, filename):
         """单张图片处理完成后的回调"""
@@ -1668,34 +1780,50 @@ class ImageObfuscationApp:
         self.process_btn.config(state=tk.NORMAL)
         self.stop_btn.config(state=tk.DISABLED)
         
-        # 显示处理结果
         success_count = len(self.batch_temp_files)
         error_count = len(self.batch_errors)
+        elapsed = time.time() - self.batch_start_time
+        speed = success_count / elapsed if elapsed > 0 else 0
+        
+        summary = (
+            f"批量处理完成！\n"
+            f"成功: {success_count} 张\n"
+            f"失败: {error_count} 张\n"
+            f"耗时: {elapsed:.1f}秒\n"
+            f"速度: {speed:.1f}张/秒"
+        )
         
         if error_count > 0:
-            error_msg = "\n".join([f"{fname}: {err}" for fname, err in self.batch_errors])
-            self.status_label.config(text=f"处理完成！成功: {success_count}, 失败: {error_count}")
-            messagebox.showwarning("警告", f"批量处理完成！\n成功: {success_count} 张\n失败: {error_count} 张\n\n失败详情:\n{error_msg}")
-        else:
-            self.status_label.config(text=f"批量处理完成！共处理 {success_count} 张图片")
+            error_msg = "\n".join([f"{fname}: {err}" for fname, err in self.batch_errors[:5]])
+            if len(self.batch_errors) > 5:
+                error_msg += f"\n...还有{len(self.batch_errors)-5}个错误"
+            summary += f"\n\n失败详情:\n{error_msg}"
         
-        # 询问用户是否导出
+        self.status_label.config(text=f"完成！{success_count}张, {speed:.1f}张/秒")
+        self.progress['value'] = 100
+        
+        messagebox.showinfo("V5.0 处理完成", summary)
+        
+        # 询问是否导出
         if success_count > 0:
-            if messagebox.askyesno("导出", f"批量处理完成！共处理 {success_count} 张图片，是否导出？"):
+            if messagebox.askyesno("导出", f"批量处理完成！共 {success_count} 张图片，是否导出？"):
                 self.export_batch_results()
     
     def on_batch_stopped(self):
         """批量处理停止后的回调"""
         self.batch_processing = False
-        self.progress['value'] = 0
-        self.status_label.config(text="已停止")
         self.process_btn.config(state=tk.NORMAL)
         self.stop_btn.config(state=tk.DISABLED)
         
-        # 如果有已处理的文件，询问是否导出
-        if self.batch_temp_files:
-            if messagebox.askyesno("导出", f"已处理 {len(self.batch_temp_files)} 张图片，是否导出？"):
+        success_count = len(self.batch_temp_files)
+        if success_count > 0:
+            self.status_label.config(text=f"已停止，处理了 {success_count} 张图片")
+            self.progress['value'] = 0
+            if messagebox.askyesno("导出", f"已处理 {success_count} 张图片，是否导出？"):
                 self.export_batch_results()
+        else:
+            self.status_label.config(text="已停止")
+            self.progress['value'] = 0
     
     def export_batch_results(self):
         """导出批量处理结果"""
@@ -1762,6 +1890,53 @@ class ImageObfuscationApp:
         self.root.after(2000, self.update_hardware_status)
 
 
+def enable_windows_drag_drop(app):
+    """
+    启用 Windows 原生拖拽支持 (WM_DROPFILES)
+    通过子类化窗口过程捕获文件拖拽事件
+    """
+    try:
+        hwnd = ctypes.windll.user32.GetParent(app.root.winfo_id())
+        ctypes.windll.shell32.DragAcceptFiles(hwnd, True)
+
+        WM_DROPFILES = 0x0233
+        GWL_WNDPROC = -4
+
+        WndProcType = ctypes.WINFUNCTYPE(
+            ctypes.c_int,
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM
+        )
+
+        original_proc = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_WNDPROC)
+
+        def new_proc(hwnd, msg, wparam, lparam):
+            if msg == WM_DROPFILES:
+                hdrop = wparam
+                count = ctypes.windll.shell32.DragQueryFileW(hdrop, -1, None, 0)
+                files = []
+                buf = ctypes.create_unicode_buffer(260)
+                for i in range(count):
+                    ctypes.windll.shell32.DragQueryFileW(hdrop, i, buf, 260)
+                    files.append(buf.value)
+                ctypes.windll.shell32.DragFinish(hdrop)
+                if files:
+                    app.root.after(0, lambda: app.handle_dropped_files(files))
+                return 0
+            return ctypes.windll.user32.CallWindowProcW(original_proc, hwnd, msg, wparam, lparam)
+
+        proc_ptr = WndProcType(new_proc)
+        ctypes.windll.user32.SetWindowLongW(hwnd, GWL_WNDPROC, ctypes.cast(proc_ptr, ctypes.c_void_p).value)
+
+        import atexit
+        atexit.register(lambda: ctypes.windll.user32.SetWindowLongW(hwnd, GWL_WNDPROC, original_proc))
+        return proc_ptr
+    except Exception:
+        return None
+
+
 def gui_main():
     """图形界面入口"""
     # 启动内存自动清理线程
@@ -1775,6 +1950,10 @@ def gui_main():
         pass
     
     app = ImageObfuscationApp(root)
+    
+    # 启用 Windows 拖拽支持
+    if sys.platform.startswith('win'):
+        enable_windows_drag_drop(app)
     
     try:
         root.mainloop()
