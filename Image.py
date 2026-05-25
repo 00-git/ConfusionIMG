@@ -22,15 +22,15 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QRadioButton, QButtonGroup, QProgressBar,
     QFrame, QSplitter, QFileDialog, QMessageBox, QScrollArea,
-    QSizePolicy
+    QSizePolicy, QSpinBox
 )
-from PySide6.QtCore import Qt, QThread, Signal, QTimer, QRect
+from PySide6.QtCore import Qt, QThread, Signal, QRect
 from PySide6.QtGui import QPixmap, QImage, QFont, QIcon, QPalette, QColor, QDragEnterEvent, QDropEvent
 
 # ===== 模块级多进程工作函数 =====
 def batch_image_worker(task):
     result_file = task['result_file']
-    result = {'success': False, 'filename': task['original_name'], 'temp_path': None, 'error': None}
+    result = {'success': False, 'filename': task['original_name'], 'temp_path': None, 'error': None, 'task_index': task.get('task_index', 0)}
     try:
         from image_processing import encrypt_image, decrypt_image, invert_colors, tile_process
         input_path = task['input_path']
@@ -359,7 +359,7 @@ def process_directory(input_dir, output_dir, mode, efficiency_mode=False, progre
 # ===== PySide6 批量处理工作线程 =====
 class BatchWorker(QThread):
     progress_updated = Signal(float, int)
-    image_processed = Signal(str, str)
+    image_processed = Signal(str, str, int)
     finished = Signal()
     error_occurred = Signal(str, str)
 
@@ -373,6 +373,9 @@ class BatchWorker(QThread):
         self.processed_indices = set()
         self.batch_temp_files = []
         self.batch_errors = []
+
+    def set_worker_count(self, count):
+        self.worker_count = max(1, count)
 
     def run(self):
         from multiprocessing import Process
@@ -426,7 +429,7 @@ class BatchWorker(QThread):
                 self.processed_indices.add(idx)
                 if result['success']:
                     self.batch_temp_files.append(result['temp_path'])
-                    self.image_processed.emit(result['temp_path'], result['filename'])
+                    self.image_processed.emit(result['temp_path'], result['filename'], result.get('task_index', idx))
                 else:
                     self.batch_errors.append((result['filename'], result['error']))
                     self.error_occurred.emit(result['filename'], result['error'] or '未知错误')
@@ -492,7 +495,7 @@ class SingleImageWorker(QThread):
 class ImageObfuscationApp(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("图片混淆工具 V6.0 - 希尔伯特曲线")
+        self.setWindowTitle("图片混淆工具 V7.0 - 希尔伯特曲线")
         self.setMinimumSize(960, 680)
         self.resize(1100, 720)
 
@@ -503,6 +506,9 @@ class ImageObfuscationApp(QMainWindow):
         self.batch_total = 0
         self.batch_mode = None
         self.batch_temp_files = []
+        self.batch_original_files = []
+        self.batch_current_index = -1
+        self.batch_latest_index = -1
         self.batch_errors = []
         self.batch_start_time = 0
         self.temp_dir = None
@@ -510,10 +516,10 @@ class ImageObfuscationApp(QMainWindow):
         self.worker_thread = None
         self.single_worker = None
         self.optimal_tile_size = calculate_optimal_tile_size()
+        self._nav_in_progress = False
 
         self._setup_ui()
         self._update_system_info()
-        self._start_hardware_monitor()
 
         self.setAcceptDrops(True)
 
@@ -610,14 +616,43 @@ class ImageObfuscationApp(QMainWindow):
         run_mode_layout.addWidget(mode_label)
 
         mode_row = QHBoxLayout()
-        self.efficiency_mode_var = True
-        self.eco_radio = QRadioButton("节能模式 (单进程)")
-        self.perf_radio = QRadioButton("效率模式 (多进程)")
+        self.eco_radio = QRadioButton("节能模式")
+        self.perf_radio = QRadioButton("效率模式")
+        self.manual_radio = QRadioButton("手动模式")
         self.perf_radio.setChecked(True)
         self.eco_radio.toggled.connect(self._on_mode_changed)
+        self.perf_radio.toggled.connect(self._on_mode_changed)
+        self.manual_radio.toggled.connect(self._on_mode_changed)
         mode_row.addWidget(self.eco_radio)
         mode_row.addWidget(self.perf_radio)
+        mode_row.addWidget(self.manual_radio)
         run_mode_layout.addLayout(mode_row)
+
+        manual_row = QHBoxLayout()
+        worker_label = QLabel("进程数:")
+        worker_label.setStyleSheet("color: #2c3e50; font-size: 12px;")
+        self.worker_spin = QSpinBox()
+        self.worker_spin.setRange(1, 9999)
+        self.worker_spin.setValue(4)
+        self.worker_spin.setEnabled(False)
+        self.worker_spin.setFixedWidth(60)
+        self.worker_spin.valueChanged.connect(self._on_worker_count_changed)
+        manual_row.addWidget(worker_label)
+        manual_row.addWidget(self.worker_spin)
+        manual_row.addSpacing(12)
+        mem_label = QLabel("内存上限:")
+        mem_label.setStyleSheet("color: #2c3e50; font-size: 12px;")
+        self.mem_spin = QSpinBox()
+        self.mem_spin.setRange(1, 90)
+        self.mem_spin.setValue(65)
+        self.mem_spin.setSuffix("%")
+        self.mem_spin.setEnabled(False)
+        self.mem_spin.setFixedWidth(60)
+        self.mem_spin.valueChanged.connect(self._on_mem_spin_changed)
+        manual_row.addWidget(mem_label)
+        manual_row.addWidget(self.mem_spin)
+        manual_row.addStretch()
+        run_mode_layout.addLayout(manual_row)
 
         self.mode_detail = QLabel("")
         self.mode_detail.setStyleSheet("color: #95a5a6; font-size: 11px;")
@@ -717,29 +752,11 @@ class ImageObfuscationApp(QMainWindow):
         self.status_label = QLabel("就绪")
         self.status_label.setStyleSheet("color: #7f8c8d; font-size: 11px;")
         progress_layout.addWidget(self.status_label)
+        self.hint_label = QLabel("")
+        self.hint_label.setStyleSheet("color: #e67e22; font-size: 10px;")
+        self.hint_label.setVisible(False)
+        progress_layout.addWidget(self.hint_label)
         left_layout.addWidget(progress_group)
-
-        # 硬件状态
-        hw_group = QFrame()
-        hw_group.setObjectName("hwGroup")
-        hw_layout = QHBoxLayout(hw_group)
-        hw_layout.setContentsMargins(6, 4, 6, 4)
-        hw_layout.setSpacing(8)
-
-        self.cpu_label = QLabel("CPU: --%")
-        self.cpu_label.setStyleSheet("color: #2c3e50; font-size: 11px;")
-        self.mem_label = QLabel("内存: -- GB / -- GB")
-        self.mem_label.setStyleSheet("color: #2c3e50; font-size: 11px;")
-        self.disk_label = QLabel("磁盘: --%")
-        self.disk_label.setStyleSheet("color: #2c3e50; font-size: 11px;")
-        self.gpu_label = QLabel("GPU: --%")
-        self.gpu_label.setStyleSheet("color: #2c3e50; font-size: 11px;")
-
-        hw_layout.addWidget(self.cpu_label)
-        hw_layout.addWidget(self.mem_label)
-        hw_layout.addWidget(self.disk_label)
-        hw_layout.addWidget(self.gpu_label)
-        left_layout.addWidget(hw_group)
 
         left_layout.addStretch()
 
@@ -796,6 +813,35 @@ class ImageObfuscationApp(QMainWindow):
 
         right_layout.addWidget(splitter)
 
+        # 批量结果翻页导航
+        nav_frame = QFrame()
+        nav_frame.setObjectName("navFrame")
+        nav_frame.setFixedHeight(36)
+        nav_layout = QHBoxLayout(nav_frame)
+        nav_layout.setContentsMargins(4, 2, 4, 2)
+        nav_layout.setSpacing(8)
+
+        self.prev_btn = QPushButton("◀")
+        self.prev_btn.setObjectName("navBtn")
+        self.prev_btn.setFixedWidth(40)
+        self.prev_btn.setEnabled(False)
+        self.prev_btn.clicked.connect(self._go_prev)
+
+        self.page_label = QLabel("")
+        self.page_label.setAlignment(Qt.AlignCenter)
+
+        self.next_btn = QPushButton("▶")
+        self.next_btn.setObjectName("navBtn")
+        self.next_btn.setFixedWidth(40)
+        self.next_btn.setEnabled(False)
+        self.next_btn.clicked.connect(self._go_next)
+
+        nav_layout.addWidget(self.prev_btn)
+        nav_layout.addWidget(self.page_label)
+        nav_layout.addSpacing(4)
+        nav_layout.addWidget(self.next_btn)
+        right_layout.addWidget(nav_frame)
+
         # 组装主布局
         main_layout.addWidget(left_panel)
         main_layout.addWidget(right_panel, 1)
@@ -828,8 +874,18 @@ class ImageObfuscationApp(QMainWindow):
         self.batch_files = None
         self.batch_total = 0
         self.batch_mode = None
+        self.batch_temp_files = []
+        self.batch_original_files = []
+        self.batch_current_index = -1
+        self.batch_latest_index = -1
+        self.batch_errors = []
+        self.prev_btn.setEnabled(False)
+        self.next_btn.setEnabled(False)
+        self.page_label.setText("")
 
     def _show_preview(self, pixmap):
+        if pixmap.isNull():
+            return
         label_size = self.original_label.size()
         if label_size.width() > 0 and label_size.height() > 0:
             scaled = pixmap.scaled(label_size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
@@ -839,6 +895,8 @@ class ImageObfuscationApp(QMainWindow):
         self.original_label.setAlignment(Qt.AlignCenter)
 
     def _show_processed_preview(self, pixmap):
+        if pixmap.isNull():
+            return
         label_size = self.processed_label.size()
         if label_size.width() > 0 and label_size.height() > 0:
             scaled = pixmap.scaled(label_size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
@@ -846,6 +904,80 @@ class ImageObfuscationApp(QMainWindow):
             scaled = pixmap.scaled(400, 300, Qt.KeepAspectRatio, Qt.SmoothTransformation)
         self.processed_label.setPixmap(scaled)
         self.processed_label.setAlignment(Qt.AlignCenter)
+
+    def _update_batch_nav(self):
+        completed = [t for t in self.batch_temp_files if t is not None]
+        total = len(completed)
+        if total == 0:
+            self.page_label.setText("")
+            self.prev_btn.setEnabled(False)
+            self.next_btn.setEnabled(False)
+            return
+        idx = self.batch_current_index
+
+
+        self.page_label.setText(f"第 {idx + 1}/{self.batch_total} 张")
+        # 按钮始终可用，导航时自动跳过未完成的图片
+        self.prev_btn.setEnabled(idx > 0)
+        self.next_btn.setEnabled(idx < self.batch_total - 1)
+
+    def _go_prev(self):
+        if self._nav_in_progress:
+            return
+        self._nav_in_progress = True
+        self.prev_btn.setEnabled(False)
+        self.next_btn.setEnabled(False)
+        idx = self.batch_current_index
+        prev_idx = next((i for i in range(idx - 1, -1, -1) if self.batch_temp_files[i] is not None), None)
+        if prev_idx is not None and self._load_batch_preview(prev_idx):
+            self.batch_current_index = prev_idx
+        self._update_batch_nav()
+        self._nav_in_progress = False
+
+    def _go_next(self):
+        if self._nav_in_progress:
+            return
+        self._nav_in_progress = True
+        self.prev_btn.setEnabled(False)
+        self.next_btn.setEnabled(False)
+        idx = self.batch_current_index
+        next_idx = next((i for i in range(idx + 1, self.batch_total) if self.batch_temp_files[i] is not None), None)
+        if next_idx is not None and self._load_batch_preview(next_idx):
+            self.batch_current_index = next_idx
+        self._update_batch_nav()
+        self._nav_in_progress = False
+
+    def _load_batch_preview(self, index):
+        if index < 0 or index >= len(self.batch_temp_files):
+            return False
+        orig_ok = False
+        proc_ok = False
+        try:
+            orig_path = self.batch_original_files[index]
+            if os.path.exists(orig_path):
+                orig_pixmap = QPixmap(orig_path)
+                if not orig_pixmap.isNull():
+                    self._show_preview(orig_pixmap)
+                    orig_ok = True
+        except Exception:
+            pass
+        try:
+            proc_path = self.batch_temp_files[index]
+            if proc_path and os.path.exists(proc_path):
+                proc_pixmap = QPixmap(proc_path)
+                if not proc_pixmap.isNull():
+                    self._show_processed_preview(proc_pixmap)
+                    proc_ok = True
+            if proc_ok:
+                self.processed_image_path = proc_path
+                self.save_btn.setEnabled(True)
+            else:
+                self.processed_image_path = None
+                self.save_btn.setEnabled(False)
+        except Exception:
+            self.processed_image_path = None
+            self.save_btn.setEnabled(False)
+        return orig_ok or proc_ok
 
     def _update_system_info(self):
         resources = get_system_resources()
@@ -859,42 +991,72 @@ class ImageObfuscationApp(QMainWindow):
 
     def _on_mode_changed(self):
         efficiency = calculate_efficiency_mode_workers()
-        if self.perf_radio.isChecked():
-            mode_desc = efficiency.get('mode_desc', '效率模式')
+        resources = get_system_resources()
+        total_cores = resources['cpu_count']
+        total_mem_gb = resources['total_memory_gb']
+
+        if self.eco_radio.isChecked():
+            self.worker_spin.setEnabled(False)
+            self.mem_spin.setEnabled(False)
             self.mode_detail.setText(
-                f"{mode_desc} | {efficiency['worker_count']} 个进程 | "
-                f"内存限制: {efficiency['memory_limit_gb']:.1f} GB"
+                f"单进程处理，资源占用较低 | 适用于小批量处理"
+            )
+        elif self.perf_radio.isChecked():
+            self.worker_spin.setEnabled(False)
+            self.mem_spin.setEnabled(False)
+            auto_workers = efficiency['worker_count']
+            auto_mem_gb = efficiency['memory_limit_gb']
+            self.mode_detail.setText(
+                f"自动优化 | 建议 {auto_workers} 进程, 内存 ≤{auto_mem_gb:.1f}GB"
             )
         else:
-            self.mode_detail.setText("单进程处理，资源占用较低 | 适用于小批量处理")
+            self.worker_spin.setEnabled(True)
+            self.mem_spin.setEnabled(True)
+            mem_pct = self.mem_spin.value()
+            mem_gb = total_mem_gb * mem_pct / 100
+            self.mode_detail.setText(
+                f"手动模式 | {self.worker_spin.value()} 进程, 内存 ≤{mem_gb:.1f}GB"
+            )
 
-    def _start_hardware_monitor(self):
-        self._hw_timer = QTimer()
-        self._hw_timer.timeout.connect(self._update_hardware)
-        self._hw_timer.start(2000)
+    def _on_worker_count_changed(self, value):
+        if self.manual_radio.isChecked():
+            resources = get_system_resources()
+            mem_pct = self.mem_spin.value()
+            mem_gb = resources['total_memory_gb'] * mem_pct / 100
 
-    def _update_hardware(self):
-        try:
-            cpu = psutil.cpu_percent()
-            self.cpu_label.setText(f"CPU: {cpu}%")
+            total_cores = psutil.cpu_count(logical=True) or 1
+            cpu_cap = max(1, int(total_cores * 0.9))
+            total_mem = psutil.virtual_memory().total
+            mem_limit = total_mem * min(mem_pct, 90) / 100
+            mem_cap = max(1, int(mem_limit / (256 * 1024 * 1024)))
+            capped = max(1, min(value, cpu_cap, mem_cap))
 
-            mem = psutil.virtual_memory()
-            used_gb = mem.used / (1024 ** 3)
-            total_gb = mem.total / (1024 ** 3)
-            self.mem_label.setText(f"内存: {used_gb:.1f} GB / {total_gb:.1f} GB")
+            if capped != value:
+                self.worker_spin.blockSignals(True)
+                self.worker_spin.setValue(capped)
+                self.worker_spin.blockSignals(False)
+                self.hint_label.setText(
+                    f"已限制为 {capped} 进程（需求 {value} 超资源上限）"
+                )
+                self.hint_label.setVisible(True)
+                value = capped
+            else:
+                self.mode_detail.setText(
+                    f"手动模式 | {value} 进程, 内存 ≤{mem_gb:.1f}GB"
+                )
 
-            disk = psutil.disk_usage('/')
-            self.disk_label.setText(f"磁盘: {disk.percent:.1f}%")
+            if self.worker_thread is not None and self.worker_thread.isRunning():
+                self.worker_thread.set_worker_count(value)
+                if capped == value:
+                    self.status_label.setText(f"运行中 | 已热替换进程数: {value}")
 
-            try:
-                r = subprocess.run(['nvidia-smi', '--query-gpu=utilization.gpu', '--format=csv,noheader,nounits'],
-                                   capture_output=True, text=True, creationflags=subprocess.CREATE_NO_WINDOW)
-                gpu = r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else "--"
-            except Exception:
-                gpu = "--"
-            self.gpu_label.setText(f"GPU: {gpu}%")
-        except Exception:
-            pass
+    def _on_mem_spin_changed(self, value):
+        if self.manual_radio.isChecked():
+            resources = get_system_resources()
+            mem_gb = resources['total_memory_gb'] * value / 100
+            self.mode_detail.setText(
+                f"手动模式 | {self.worker_spin.value()} 进程, 内存 ≤{mem_gb:.1f}GB"
+            )
 
     # ----- 文件操作 -----
     def _select_image(self):
@@ -983,8 +1145,10 @@ class ImageObfuscationApp(QMainWindow):
         self.process_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self.save_btn.setEnabled(False)
+        self.reset_btn.setEnabled(False)
         self.progress_bar.setValue(0)
         self.status_label.setText("处理中... 0%")
+        self.hint_label.setVisible(False)
 
         self.single_worker = SingleImageWorker(self.current_image_path, output_path, mode, self.optimal_tile_size)
         self.single_worker.progress_updated.connect(lambda p, eta: self._on_single_progress(p, eta))
@@ -1002,9 +1166,11 @@ class ImageObfuscationApp(QMainWindow):
         self.processed_image_path = output_path
         self.progress_bar.setValue(100)
         self.status_label.setText("处理完成！")
+        self.hint_label.setVisible(False)
         self.save_btn.setEnabled(True)
         self.process_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
+        self.reset_btn.setEnabled(True)
         try:
             pixmap = QPixmap(output_path)
             self._show_processed_preview(pixmap)
@@ -1015,47 +1181,86 @@ class ImageObfuscationApp(QMainWindow):
         QMessageBox.critical(self, "错误", f"处理失败: {err_msg}")
         self.process_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
+        self.reset_btn.setEnabled(True)
         self.status_label.setText("处理失败")
+        self.hint_label.setVisible(False)
 
     def _start_batch_process(self):
         input_dir = self.batch_input_dir
         mode = self.batch_mode
         image_files = self.batch_files
         self.batch_total = len(image_files)
-        self.batch_temp_files = []
         self.batch_errors = []
         self.batch_start_time = time.time()
 
         self.temp_dir = os.path.join(os.getcwd(), 'obfuscation')
+        # 开始前自动清空缓存文件夹
+        if os.path.exists(self.temp_dir):
+            try:
+                for f in os.listdir(self.temp_dir):
+                    fp = os.path.join(self.temp_dir, f)
+                    try:
+                        if os.path.isfile(fp):
+                            os.remove(fp)
+                        elif os.path.isdir(fp):
+                            shutil.rmtree(fp, ignore_errors=True)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
         if not os.path.exists(self.temp_dir):
             os.makedirs(self.temp_dir)
 
+        # 按原始顺序预分配数组，确保结果按索引存放
+        self.batch_temp_files = [None] * self.batch_total
+        self.batch_original_files = [os.path.join(input_dir, f) for f in image_files]
+        self.batch_current_index = -1
+        self.batch_latest_index = -1
+
         self.status_label.setText(f"批量处理开始，共 {self.batch_total} 张图片")
+        self.hint_label.setVisible(False)
         self.process_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self.save_btn.setEnabled(False)
+        self.reset_btn.setEnabled(False)
         self.progress_bar.setValue(0)
 
-        if self.perf_radio.isChecked():
+        capped = False
+        if self.eco_radio.isChecked():
+            worker_count = 1
+            socket_cores = None
+        elif self.perf_radio.isChecked():
             config = calculate_efficiency_mode_workers()
             worker_count = config['worker_count']
             socket_cores = config.get('socket_cores')
         else:
-            worker_count = 1
+            raw_workers = self.worker_spin.value()
             socket_cores = None
+            total_cores = psutil.cpu_count(logical=True) or 1
+            cpu_cap = max(1, int(total_cores * 0.9))
+            total_mem = psutil.virtual_memory().total
+            mem_limit = total_mem * min(self.mem_spin.value(), 90) / 100
+            mem_cap = max(1, int(mem_limit / (256 * 1024 * 1024)))
+            worker_count = min(raw_workers, cpu_cap, mem_cap)
+            worker_count = max(1, worker_count)
+            capped = worker_count < raw_workers
+            if capped:
+                suggested = max(1, int(worker_count * 0.9))
+                self.worker_spin.setValue(suggested)
+                worker_count = suggested
+                self.hint_label.setText(
+                    f"已调整为 {suggested} 进程（"
+                    f"{(raw_workers * 256) / 1024:.1f}GB 需求 > "
+                    f"{mem_limit / (1024**3):.1f}GB 上限）"
+                )
+                self.hint_label.setVisible(True)
 
         if socket_cores:
             self.status_label.setText(f"NUMA亲和: 使用 {worker_count} 个进程 (绑定于 {len(socket_cores)} 核)")
+        elif not capped:
+            self.status_label.setText(f"使用 {worker_count} 个进程处理")
         else:
-            self.status_label.setText(f"并行处理模式: 使用 {worker_count} 个进程")
-
-        available_mem = psutil.virtual_memory().available / (1024 ** 3)
-        max_by_mem = max(1, int(available_mem * 0.4 / 0.5))
-        worker_count = min(worker_count, max_by_mem)
-        cpu_count = psutil.cpu_count(logical=True)
-        if cpu_count:
-            worker_count = min(worker_count, cpu_count - 1)
-        worker_count = max(1, worker_count)
+            self.status_label.setText(f"使用 {worker_count} 个进程处理")
 
         result_file_dir = os.path.join(self.temp_dir, '_results')
         if not os.path.exists(result_file_dir):
@@ -1063,15 +1268,16 @@ class ImageObfuscationApp(QMainWindow):
 
         tasks = []
         for i, f in enumerate(image_files):
-            name, ext = os.path.splitext(f)
+            ext = os.path.splitext(f)[1]
             input_path = os.path.join(input_dir, f)
-            output_filename = f"{name}_{mode}{ext}"
+            output_filename = f"{i + 1:04d}_{mode}{ext}"
             output_path = os.path.join(self.temp_dir, output_filename)
             result_file = os.path.join(result_file_dir, f"_result_{i}.json")
             tasks.append({
                 'input_path': input_path, 'output_path': output_path,
                 'mode': mode, 'tile_size': self.optimal_tile_size,
-                'original_name': f, 'result_file': result_file
+                'original_name': f, 'result_file': result_file,
+                'task_index': i
             })
 
         self.worker_thread = BatchWorker(tasks, worker_count, socket_cores)
@@ -1087,26 +1293,33 @@ class ImageObfuscationApp(QMainWindow):
         self.progress_bar.setValue(int(progress))
         self.status_label.setText(f"处理中: {success_count}/{self.batch_total} ({progress:.1f}%) - {speed:.1f}张/秒")
 
-    def _on_batch_image_processed(self, temp_path, filename):
-        self.batch_temp_files.append(temp_path)
-        try:
-            input_path = os.path.join(self.batch_input_dir, filename)
-            orig_pixmap = QPixmap(input_path)
-            self._show_preview(orig_pixmap)
-            proc_pixmap = QPixmap(temp_path)
-            self._show_processed_preview(proc_pixmap)
-            self.processed_image_path = temp_path
-            self.save_btn.setEnabled(True)
-        except Exception:
-            pass
+    def _on_batch_image_processed(self, temp_path, filename, index):
+        self.batch_temp_files[index] = temp_path
+        orig_path = os.path.join(self.batch_input_dir, filename)
+        self.batch_original_files[index] = orig_path
+        self.processed_image_path = temp_path
+        # 只在以下情况自动更新当前索引：
+        # 1. 还没有选中任何图片（首次完成）
+        # 2. 用户当前正好在看最新的那张（追更模式）
+        prev_latest = self.batch_latest_index
+        if index > self.batch_latest_index:
+            self.batch_latest_index = index
+        if self.batch_current_index < 0 or self.batch_current_index == prev_latest:
+            self.batch_current_index = index
+            self._load_batch_preview(self.batch_current_index)
+        self.save_btn.setEnabled(True)
+        self._update_batch_nav()
+        if len([t for t in self.batch_temp_files if t is not None]) >= self.batch_total:
+            self._load_batch_preview(self.batch_current_index)
 
     def _on_batch_finished(self):
         if self.worker_thread is None:
             return
         self.process_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
+        self.reset_btn.setEnabled(True)
 
-        success_count = len(self.batch_temp_files)
+        success_count = len([t for t in self.batch_temp_files if t is not None])
         error_count = len(self.batch_errors)
         elapsed = time.time() - self.batch_start_time
         speed = success_count / elapsed if elapsed > 0 else 0
@@ -1121,12 +1334,15 @@ class ImageObfuscationApp(QMainWindow):
             summary += "\n\n请点击「保存结果」按钮导出图片"
 
         self.status_label.setText(f"完成！{success_count}张, {speed:.1f}张/秒")
+        self.hint_label.setVisible(False)
         self.progress_bar.setValue(100)
-        QMessageBox.information(self, "V6.0 处理完成", summary)
+        QMessageBox.information(self, "V7.0 处理完成", summary)
+
+        if success_count > 0:
+            self.file_label.setText(f"批量结果: {success_count} 张图片 (可用 ◀ ▶ 翻页浏览)")
+            self._update_batch_nav()
 
         self.worker_thread = None
-        self.batch_input_dir = None
-        self.batch_files = None
 
     def _stop_process(self):
         if self.single_worker and self.single_worker.isRunning():
@@ -1135,8 +1351,10 @@ class ImageObfuscationApp(QMainWindow):
             self.single_worker = None
             self.progress_bar.setValue(0)
             self.status_label.setText("已停止")
+            self.hint_label.setVisible(False)
             self.process_btn.setEnabled(True)
             self.stop_btn.setEnabled(False)
+            self.reset_btn.setEnabled(True)
         elif self.worker_thread and self.worker_thread.isRunning():
             try:
                 self.worker_thread.finished.disconnect(self._on_batch_finished)
@@ -1144,12 +1362,13 @@ class ImageObfuscationApp(QMainWindow):
                 pass
             self.worker_thread.stop()
             self.worker_thread.wait(3000)
-            success_count = len(self.worker_thread.batch_temp_files)
             error_count = len(self.worker_thread.batch_errors)
-            self.batch_temp_files = self.worker_thread.batch_temp_files
+            
             self.worker_thread = None
             self.process_btn.setEnabled(True)
             self.stop_btn.setEnabled(False)
+            self.reset_btn.setEnabled(True)
+            success_count = len([t for t in self.batch_temp_files if t is not None])
             elapsed = time.time() - self.batch_start_time
             speed = success_count / elapsed if elapsed > 0 else 0
             if success_count > 0 or error_count > 0:
@@ -1161,13 +1380,18 @@ class ImageObfuscationApp(QMainWindow):
                     summary += f"\n\n失败详情:\n{errors}"
                 if success_count > 0:
                     summary += "\n\n请点击「保存结果」按钮导出图片"
-                QMessageBox.information(self, "V6.0 已停止", summary)
+                QMessageBox.information(self, "V7.0 已停止", summary)
                 self.status_label.setText(f"已停止，处理了 {success_count} 张图片")
+                if success_count > 0:
+                    last_idx = max(i for i, t in enumerate(self.batch_temp_files) if t is not None)
+                    self.batch_current_index = last_idx
+                    self._load_batch_preview(self.batch_current_index)
+                    self._update_batch_nav()
+                    self.file_label.setText(f"批量结果: {success_count} 张图片 (可用 ◀ ▶ 翻页浏览)")
             else:
                 self.status_label.setText("已停止")
+                self.hint_label.setVisible(False)
                 self.progress_bar.setValue(0)
-            self.batch_input_dir = None
-            self.batch_files = None
 
     def _export_batch_results(self):
         output_dir = QFileDialog.getExistingDirectory(self, "选择输出目录")
@@ -1178,6 +1402,8 @@ class ImageObfuscationApp(QMainWindow):
             os.makedirs(final_dir)
         saved = 0
         for temp_path in self.batch_temp_files:
+            if temp_path is None:
+                continue
             try:
                 shutil.copy2(temp_path, os.path.join(final_dir, os.path.basename(temp_path)))
                 saved += 1
@@ -1224,12 +1450,11 @@ class ImageObfuscationApp(QMainWindow):
         self.processed_label.setAlignment(Qt.AlignCenter)
         self.file_label.setText("拖拽图片或目录到窗口 | 或点击上方按钮选择文件")
         self.status_label.setText("就绪")
+        self.hint_label.setVisible(False)
         self.progress_bar.setValue(0)
         self.process_btn.setEnabled(False)
         self.save_btn.setEnabled(False)
         self.stop_btn.setEnabled(False)
-        self.batch_temp_files = []
-        self.batch_errors = []
 
 
 # ===== 入口 =====
@@ -1279,11 +1504,11 @@ def gui_main():
         #runModeGroup, #procModeGroup, #fileGroup, #actionGroup {
             border: 1px solid #dde1e6; border-radius: 6px; background: white; padding: 8px;
         }
-        #hwGroup {
-            border: 1px solid #dde1e6; border-radius: 6px; background: white; padding: 6px;
-        }
         #leftPreviewFrame, #rightPreviewFrame {
             border: 1px solid #dde1e6; border-radius: 6px; background: #fafafa;
+        }
+        #navFrame {
+            border: 1px solid #dde1e6; border-radius: 6px; background: #f8f9fa; padding: 2px;
         }
         QPushButton {
             background: #4a90d9; color: white; border: none; border-radius: 5px;
@@ -1298,6 +1523,9 @@ def gui_main():
         QPushButton#clearBtn:hover { background: #6c7a7d; }
         QPushButton#saveBtn { background: #27ae60; }
         QPushButton#saveBtn:hover { background: #219a52; }
+        QPushButton#navBtn { background: #6c7a7d; min-width: 36px; min-height: 28px; padding: 4px; font-size: 14px; }
+        QPushButton#navBtn:hover { background: #5a686b; }
+        QPushButton#navBtn:disabled { background: #d5d8dc; }
         QProgressBar {
             border: none; border-radius: 4px; background: #ecf0f1;
             height: 8px; text-align: center; font-size: 10px;

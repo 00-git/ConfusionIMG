@@ -22,7 +22,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='ConfusionIMG-tool-v6',
+    name='ConfusionIMG-tool-v7',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
