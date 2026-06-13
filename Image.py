@@ -14,7 +14,7 @@ import json
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from PIL import Image
 import numpy as np
-from image_processing import process_image_for_pool, encrypt_image, decrypt_image, invert_colors, tile_process
+from image_processing import process_image_for_pool, encrypt_image, decrypt_image, invert_colors, encrypt_columns, decrypt_columns, tile_process
 import ctypes
 from ctypes import wintypes
 
@@ -32,7 +32,7 @@ def batch_image_worker(task):
     result_file = task['result_file']
     result = {'success': False, 'filename': task['original_name'], 'temp_path': None, 'error': None, 'task_index': task.get('task_index', 0)}
     try:
-        from image_processing import encrypt_image, decrypt_image, invert_colors, tile_process
+        from image_processing import encrypt_image, decrypt_image, invert_colors, encrypt_columns, decrypt_columns, tile_process
         input_path = task['input_path']
         output_path = task['output_path']
         mode = task['mode']
@@ -43,6 +43,10 @@ def batch_image_worker(task):
             process_func = decrypt_image
         elif mode == 'invert':
             process_func = invert_colors
+        elif mode == 'encrypt_col':
+            process_func = encrypt_columns
+        elif mode == 'decrypt_col':
+            process_func = decrypt_columns
         else:
             process_func = encrypt_image
         tile_process(input_path, output_path, process_func, tile_size, None)
@@ -112,6 +116,10 @@ def process_image_for_pool(args):
             process_func = decrypt_image
         elif mode == 'invert':
             process_func = invert_colors
+        elif mode == 'encrypt_col':
+            process_func = encrypt_columns
+        elif mode == 'decrypt_col':
+            process_func = decrypt_columns
         else:
             process_func = encrypt_image
         tile_process(input_path, temp_path, process_func, tile_size, None)
@@ -241,6 +249,10 @@ def process_single_image(input_path, output_path, mode):
                 result = decrypt_image(img)
             elif mode == 'invert':
                 result = invert_colors(img)
+            elif mode == 'encrypt_col':
+                result = encrypt_columns(img)
+            elif mode == 'decrypt_col':
+                result = decrypt_columns(img)
             else:
                 raise ValueError(f"未知的处理模式: {mode}")
         if result:
@@ -478,6 +490,10 @@ class SingleImageWorker(QThread):
                 process_func = decrypt_image
             elif self.mode == 'invert':
                 process_func = invert_colors
+            elif self.mode == 'encrypt_col':
+                process_func = encrypt_columns
+            elif self.mode == 'decrypt_col':
+                process_func = decrypt_columns
             else:
                 raise ValueError(f"未知处理模式: {self.mode}")
 
@@ -674,13 +690,19 @@ class ImageObfuscationApp(QMainWindow):
         self.encrypt_radio = QRadioButton("混淆")
         self.decrypt_radio = QRadioButton("解混淆")
         self.invert_radio = QRadioButton("反色")
+        self.encrypt_col_radio = QRadioButton("列置换加密")
+        self.decrypt_col_radio = QRadioButton("列置换解密")
         self.encrypt_radio.setChecked(True)
         self.encrypt_radio.toggled.connect(lambda: self._set_process_mode("encrypt"))
         self.decrypt_radio.toggled.connect(lambda: self._set_process_mode("decrypt"))
         self.invert_radio.toggled.connect(lambda: self._set_process_mode("invert"))
+        self.encrypt_col_radio.toggled.connect(lambda: self._set_process_mode("encrypt_col"))
+        self.decrypt_col_radio.toggled.connect(lambda: self._set_process_mode("decrypt_col"))
         proc_row.addWidget(self.encrypt_radio)
         proc_row.addWidget(self.decrypt_radio)
         proc_row.addWidget(self.invert_radio)
+        proc_row.addWidget(self.encrypt_col_radio)
+        proc_row.addWidget(self.decrypt_col_radio)
         proc_mode_layout.addLayout(proc_row)
         left_layout.addWidget(proc_mode_group)
 
@@ -863,8 +885,12 @@ class ImageObfuscationApp(QMainWindow):
             return "encrypt"
         elif self.decrypt_radio.isChecked():
             return "decrypt"
-        else:
+        elif self.invert_radio.isChecked():
             return "invert"
+        elif self.encrypt_col_radio.isChecked():
+            return "encrypt_col"
+        else:
+            return "decrypt_col"
 
     def _set_process_mode(self, mode):
         self.process_mode_var = mode
